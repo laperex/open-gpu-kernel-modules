@@ -43,6 +43,7 @@
 #include "class/cl50a0.h" // NV50_MEMORY_VIRTUAL
 
 static void _virtmemFreeKernelMapping(OBJGPU *, CLI_DMA_MAPPING_INFO *);
+static void _virtmemFreeLeftoverDmaMappings(VirtualMemory *);
 
 /*!
  * _virtmemQueryVirtAllocParams
@@ -588,6 +589,100 @@ done:
 }
 
 /*!
+ * @brief Free DMA mappings that are still registered when the object dies
+ *
+ * Every DMA mapping has an inter-mapping in the resource server, which
+ * unmaps it before the object is destructed.  If the two disagree, for
+ * example after a partial unmap split them at different boundaries, a DMA
+ * mapping can outlive its inter-mapping.  It would keep its PTEs and a
+ * reference on the backing memory, and devMemoryTableNode, which is part of
+ * this object, would stay linked in Device::DevMemoryTable after the object
+ * is freed.  Unmap and drop whatever is left.
+ */
+static void
+_virtmemFreeLeftoverDmaMappings
+(
+    VirtualMemory *pVirtualMemory
+)
+{
+    Memory     *pMemory = staticCast(pVirtualMemory, Memory);
+    OBJGPU     *pGpu    = pMemory->pGpu;
+    RsClient   *pClient = RES_GET_CLIENT(pVirtualMemory);
+    OBJVASPACE *pVas    = NULL;
+    NvU32       count   = 0;
+
+    if (pVirtualMemory->pDmaMappingList == NULL)
+        return;
+
+    if (vaspaceGetByHandleOrDeviceDefault(pClient, RES_GET_HANDLE(pMemory->pDevice),
+                                          pVirtualMemory->hVASpace, &pVas) != NV_OK)
+    {
+        pVas = NULL;
+    }
+
+    while (pVirtualMemory->pDmaMappingList != NULL)
+    {
+        CLI_DMA_MAPPING_INFO *pDmaMappingInfo = pVirtualMemory->pDmaMappingList->Data;
+        NvU64                 dmaOffset       = pVirtualMemory->pDmaMappingList->keyStart;
+
+        if (pDmaMappingInfo != NULL)
+        {
+            dmaOffset = pDmaMappingInfo->DmaOffset;
+
+            NV_PRINTF(LEVEL_ERROR,
+                      "Freeing leftover DMA mapping [0x%llX, 0x%llX) of a destroyed VirtualMemory.\n",
+                      dmaOffset, dmaOffset + pDmaMappingInfo->pMemDesc->Size);
+
+            if (FLD_TEST_DRF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE, pDmaMappingInfo->Flags))
+            {
+                if ((pDmaMappingInfo->KernelPriv != NULL) &&
+                    (memdescGetAddressSpace(pDmaMappingInfo->pMemDesc) == ADDR_SYSMEM))
+                {
+                    memdescUnmapOld(pDmaMappingInfo->pMemDesc, NV_TRUE,
+                                    pDmaMappingInfo->KernelVAddr,
+                                    pDmaMappingInfo->KernelPriv);
+                    pDmaMappingInfo->KernelPriv = NULL;
+                }
+                else if (memdescGetAddressSpace(pDmaMappingInfo->pMemDesc) == ADDR_FBMEM)
+                {
+                    _virtmemFreeKernelMapping(pGpu, pDmaMappingInfo);
+                }
+            }
+
+            if (RMCFG_CLASS_NV50_P2P && pDmaMappingInfo->bP2P)
+            {
+                dmaFreeBar1P2PMapping_HAL(GPU_GET_DMA(pGpu), pDmaMappingInfo);
+            }
+
+            if ((pVas != NULL) &&
+                (!pMemory->bRpcAlloc || gpuIsSplitVasManagementServerClientRmEnabled(pGpu)))
+            {
+                dmaFreeMap(pGpu, GPU_GET_DMA(pGpu), pVas, pVirtualMemory, pDmaMappingInfo, 0);
+            }
+
+            memdescFree(pDmaMappingInfo->pMemDesc);
+            memdescDestroy(pDmaMappingInfo->pMemDesc);
+            pDmaMappingInfo->pMemDesc = NULL;
+        }
+
+        // also unlinks devMemoryTableNode with the last mapping
+        if (intermapDelDmaMapping(pClient, pVirtualMemory, dmaOffset) != NV_OK)
+        {
+            Device *pDevice = pMemory->pDevice;
+
+            btreeUnlink(&pVirtualMemory->devMemoryTableNode, &pDevice->DevMemoryTable);
+            pVirtualMemory->pDmaMappingList = NULL;
+            break;
+        }
+
+        count++;
+    }
+
+    NV_PRINTF(LEVEL_ERROR, "Freed %u leftover DMA mapping(s), hVASpace 0x%x.\n",
+              count, pVirtualMemory->hVASpace);
+}
+
+/*!
  * @brief Handle destruction of VirtualMemory specific fields
  */
 void
@@ -617,6 +712,8 @@ virtmemDestruct_IMPL
         return;
 
     NV_ASSERT(pMemDesc);
+
+    _virtmemFreeLeftoverDmaMappings(pVirtualMemory);
 
     memDestructCommon(pMemory);
 
@@ -1159,6 +1256,8 @@ virtmemMapTo_IMPL
     if (status != NV_OK)
         return status;
 
+    pDmaMappingInfo->pMemoryRef = pMemoryRef;
+
     if (bBar1P2P)
     {
         DMA_BAR1P2P_MAPPING_PRARAMS params = {0};
@@ -1521,6 +1620,28 @@ done:
 }
 
 /*!
+ * @brief Does a client DMA mapping descriptor belong to another resource than
+ *        the one being unmapped?
+ *
+ * The client mapping list is keyed by VA only, so a lookup by offset can
+ * return a different mapping that was placed in a page released by an
+ * earlier sub-page partial unmap.  The server always unmaps with the
+ * resource the inter-mapping was made from (serverInterUnmapMapping() sets
+ * hMappable from it), so compare that with the resource recorded at map
+ * time.  The reference is only compared, never dereferenced.
+ */
+static NvBool
+_virtmemDmaMappingIsForeign
+(
+    CLI_DMA_MAPPING_INFO *pDmaMappingInfo,
+    RsResourceRef        *pSrcMemoryRef
+)
+{
+    return (pSrcMemoryRef != NULL) && (pDmaMappingInfo->pMemoryRef != NULL) &&
+           (pDmaMappingInfo->pMemoryRef != pSrcMemoryRef);
+}
+
+/*!
  * @brief Unmap object from VirtualMemory object
  */
 NV_STATUS
@@ -1548,10 +1669,10 @@ virtmemUnmapFrom_IMPL
     CLI_DMA_MAPPING_INFO *pDmaMappingInfoUnmap = NULL;
 
     CLI_DMA_MAPPING_INFO *pDmaMappingInfo   = NULL;
+    RsResourceRef        *pSrcMemoryRef     = NULL;
 
     if (hMemory != NV01_NULL_OBJECT)
     {
-        RsResourceRef  *pSrcMemoryRef;
         Memory         *pMemorySrc;
 
         if (clientGetResourceRef(pClient, hMemory, &pSrcMemoryRef) != NV_OK)
@@ -1582,10 +1703,110 @@ virtmemUnmapFrom_IMPL
         return status;
 
     // Get DMA mapping info.
+    NvU64 unmapSize = pParams->size;
+
     pDmaMappingInfo = intermapGetDmaMapping(pVirtualMemory, dmaOffset);
-    NV_ASSERT_OR_RETURN(pDmaMappingInfo != NULL, NV_ERR_INVALID_OBJECT_HANDLE);
-    NvBool bPartialUnmap = dmaOffset != pDmaMappingInfo->DmaOffset || pParams->size != pDmaMappingInfo->pMemDesc->Size;
+
+    //
+    // A different mapping placed in a page released by an earlier sub-page
+    // partial unmap contains dmaOffset too.  It is not part of the request;
+    // treat the start as unregistered so the search below finds this
+    // resource's own remainder instead.
+    //
+    if ((pDmaMappingInfo != NULL) &&
+        _virtmemDmaMappingIsForeign(pDmaMappingInfo, pSrcMemoryRef))
+    {
+        pDmaMappingInfo = NULL;
+    }
+
+    if (pDmaMappingInfo == NULL)
+    {
+        NvU64 unmapEnd;
+        PNODE pNode = NULL;
+
+        if (!portSafeAddU64(dmaOffset, unmapSize, &unmapEnd))
+            unmapEnd = NV_U64_MAX;
+
+        //
+        // Partial unmaps below round the client side split outwards to the
+        // mapping page size, while the resource server splits its
+        // inter-mappings at the exact byte range.  After a sub-page partial
+        // unmap of [a, b) the server keeps [b, hi) but the client keeps
+        // [alignUp(b), hi), so a later unmap of the server fragment starts in
+        // a page that is already gone.  Unmap that client remainder instead
+        // of leaking it.
+        //
+        for (btreeEnumStart(dmaOffset, &pNode, pVirtualMemory->pDmaMappingList);
+             pNode != NULL;
+             btreeEnumNext(&pNode, pVirtualMemory->pDmaMappingList))
+        {
+            CLI_DMA_MAPPING_INFO *pCandidate = pNode->Data;
+
+            if ((pCandidate == NULL) || (pCandidate->pMemDesc == NULL))
+                continue;
+
+            if (pCandidate->DmaOffset >= unmapEnd)
+                break;
+
+            if ((pCandidate->mapPageSize != 0) &&
+                (pCandidate->DmaOffset > dmaOffset) &&
+                (pCandidate->DmaOffset == RM_ALIGN_UP(dmaOffset, pCandidate->mapPageSize)) &&
+                !_virtmemDmaMappingIsForeign(pCandidate, pSrcMemoryRef))
+            {
+                pDmaMappingInfo = pCandidate;
+                break;
+            }
+        }
+
+        if (pDmaMappingInfo != NULL)
+        {
+            const NvU64 mappedHi = pDmaMappingInfo->DmaOffset + pDmaMappingInfo->pMemDesc->Size;
+
+            dmaOffset = pDmaMappingInfo->DmaOffset;
+            unmapSize = NV_MIN(unmapEnd, mappedHi) - dmaOffset;
+        }
+        else
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "Unmap of unregistered DMA mapping range [0x%llX, 0x%llX); ignoring.\n",
+                      dmaOffset, unmapEnd);
+            return NV_OK;
+        }
+    }
+    NvBool bPartialUnmap = dmaOffset != pDmaMappingInfo->DmaOffset || unmapSize != pDmaMappingInfo->pMemDesc->Size;
     NV_ASSERT_OR_RETURN(!bPartialUnmap || !bIsIndirectPeer, NV_ERR_INVALID_ARGUMENT);
+
+    //
+    // Snap partial unmaps to the mapping page size so the MMU page tables,
+    // gvaspace mapping tree, and pDmaMappingList all describe the same range.
+    //
+    if (bPartialUnmap && pDmaMappingInfo->mapPageSize != 0)
+    {
+        const NvU64 mapPageSize = pDmaMappingInfo->mapPageSize;
+        const NvU64 mappedLo    = pDmaMappingInfo->DmaOffset;
+        const NvU64 mappedHi    = pDmaMappingInfo->DmaOffset + pDmaMappingInfo->pMemDesc->Size;
+        NvU64       alignedLo;
+        NvU64       alignedHi;
+
+        NV_ASSERT_OR_RETURN((mapPageSize & (mapPageSize - 1)) == 0, NV_ERR_INVALID_STATE);
+
+        alignedLo = RM_ALIGN_DOWN(dmaOffset, mapPageSize);
+        alignedHi = RM_ALIGN_UP(dmaOffset + unmapSize, mapPageSize);
+
+        if (alignedLo < mappedLo)
+            alignedLo = mappedLo;
+        if (alignedHi > mappedHi)
+            alignedHi = mappedHi;
+
+        if (alignedHi <= alignedLo)
+            return NV_ERR_INVALID_ARGUMENT;
+
+        dmaOffset = alignedLo;
+        unmapSize = alignedHi - alignedLo;
+
+        bPartialUnmap = dmaOffset != pDmaMappingInfo->DmaOffset ||
+                        unmapSize != pDmaMappingInfo->pMemDesc->Size;
+    }
 
     if (FLD_TEST_DRF(OS46, _FLAGS, _KERNEL_MAPPING, _ENABLE, pDmaMappingInfo->Flags))
     {
@@ -1624,6 +1845,7 @@ virtmemUnmapFrom_IMPL
 
         pDmaMappingInfoLeft->DmaOffset          = pDmaMappingInfo->DmaOffset;
         pDmaMappingInfoLeft->bP2P               = pDmaMappingInfo->bP2P;
+        pDmaMappingInfoLeft->pMemoryRef         = pDmaMappingInfo->pMemoryRef;
         pDmaMappingInfoLeft->addressTranslation = pDmaMappingInfo->addressTranslation;
         pDmaMappingInfoLeft->mapPageSize        = pDmaMappingInfo->mapPageSize;
 
@@ -1634,14 +1856,15 @@ virtmemUnmapFrom_IMPL
             failed);
     }
 
-    if (dmaOffset + pParams->size < pDmaMappingInfo->DmaOffset + pDmaMappingInfo->pMemDesc->Size)
+    if (dmaOffset + unmapSize < pDmaMappingInfo->DmaOffset + pDmaMappingInfo->pMemDesc->Size)
     {
         NV_ASSERT_OK_OR_GOTO(status,
             intermapCreateDmaMapping(pClient, pVirtualMemory, &pDmaMappingInfoRight, pDmaMappingInfo->Flags, pDmaMappingInfo->Flags2),
             failed);
 
-        pDmaMappingInfoRight->DmaOffset          = dmaOffset + pParams->size;
+        pDmaMappingInfoRight->DmaOffset          = dmaOffset + unmapSize;
         pDmaMappingInfoRight->bP2P               = pDmaMappingInfo->bP2P;
+        pDmaMappingInfoRight->pMemoryRef         = pDmaMappingInfo->pMemoryRef;
         pDmaMappingInfoRight->addressTranslation = pDmaMappingInfo->addressTranslation;
         pDmaMappingInfoRight->mapPageSize        = pDmaMappingInfo->mapPageSize;
 
@@ -1661,13 +1884,14 @@ virtmemUnmapFrom_IMPL
 
         pDmaMappingInfoUnmap->DmaOffset          = dmaOffset;
         pDmaMappingInfoUnmap->bP2P               = pDmaMappingInfo->bP2P;
+        pDmaMappingInfoUnmap->pMemoryRef         = pDmaMappingInfo->pMemoryRef;
         pDmaMappingInfoUnmap->addressTranslation = pDmaMappingInfo->addressTranslation;
         pDmaMappingInfoUnmap->mapPageSize        = pDmaMappingInfo->mapPageSize;
 
         NV_ASSERT_OK_OR_GOTO(status,
             memdescCreateSubMem(&pDmaMappingInfoUnmap->pMemDesc, pDmaMappingInfo->pMemDesc, pGpu,
                                 pDmaMappingInfoUnmap->DmaOffset - pDmaMappingInfo->DmaOffset,
-                                pParams->size),
+                                unmapSize),
             failed);
     }
 
